@@ -87,11 +87,7 @@ impl<T: Deref<Target = str>> LanguageTag<T> {
     /// ```
     #[inline]
     pub fn extended_language(&self) -> Option<&str> {
-        if self.positions.language_end == self.positions.extlang_end {
-            None
-        } else {
-            Some(&self.tag[self.positions.language_end + 1..self.positions.extlang_end])
-        }
+        self.optional_subtags(self.positions.language_end, self.positions.extlang_end)
     }
 
     /// Iterates on the [extended language subtags](https://tools.ietf.org/html/rfc5646#section-2.2.2).
@@ -138,11 +134,7 @@ impl<T: Deref<Target = str>> LanguageTag<T> {
     /// ```
     #[inline]
     pub fn script(&self) -> Option<&str> {
-        if self.positions.extlang_end == self.positions.script_end {
-            None
-        } else {
-            Some(&self.tag[self.positions.extlang_end + 1..self.positions.script_end])
-        }
+        self.optional_subtags(self.positions.extlang_end, self.positions.script_end)
     }
 
     /// Returns the [region subtag](https://tools.ietf.org/html/rfc5646#section-2.2.4).
@@ -155,11 +147,7 @@ impl<T: Deref<Target = str>> LanguageTag<T> {
     /// ```
     #[inline]
     pub fn region(&self) -> Option<&str> {
-        if self.positions.script_end == self.positions.region_end {
-            None
-        } else {
-            Some(&self.tag[self.positions.script_end + 1..self.positions.region_end])
-        }
+        self.optional_subtags(self.positions.script_end, self.positions.region_end)
     }
 
     /// Returns the [variant subtags](https://tools.ietf.org/html/rfc5646#section-2.2.5).
@@ -172,11 +160,7 @@ impl<T: Deref<Target = str>> LanguageTag<T> {
     /// ```
     #[inline]
     pub fn variant(&self) -> Option<&str> {
-        if self.positions.region_end == self.positions.variant_end {
-            None
-        } else {
-            Some(&self.tag[self.positions.region_end + 1..self.positions.variant_end])
-        }
+        self.optional_subtags(self.positions.region_end, self.positions.variant_end)
     }
 
     /// Iterates on the [variant subtags](https://tools.ietf.org/html/rfc5646#section-2.2.5).
@@ -205,11 +189,7 @@ impl<T: Deref<Target = str>> LanguageTag<T> {
     /// ```
     #[inline]
     pub fn extension(&self) -> Option<&str> {
-        if self.positions.variant_end == self.positions.extension_end {
-            None
-        } else {
-            Some(&self.tag[self.positions.variant_end + 1..self.positions.extension_end])
-        }
+        self.optional_subtags(self.positions.variant_end, self.positions.extension_end)
     }
 
     /// Iterates on the [extension subtags](https://tools.ietf.org/html/rfc5646#section-2.2.6).
@@ -238,7 +218,7 @@ impl<T: Deref<Target = str>> LanguageTag<T> {
     /// ```
     #[inline]
     pub fn private_use(&self) -> Option<&str> {
-        if self.tag.starts_with("x-") {
+        if has_private_use_prefix(self.tag.as_bytes()) {
             Some(&self.tag)
         } else if self.positions.extension_end == self.tag.len() {
             None
@@ -265,6 +245,11 @@ impl<T: Deref<Target = str>> LanguageTag<T> {
             .unwrap_or_default()
             .split_terminator('-')
     }
+
+    #[inline]
+    fn optional_subtags(&self, start: usize, end: usize) -> Option<&str> {
+        (start != end).then(|| &self.tag[start + 1..end])
+    }
 }
 
 impl LanguageTag<String> {
@@ -290,17 +275,7 @@ impl LanguageTag<String> {
                 positions: TagElementsPositions::language_only(tag.len()),
             });
         }
-        if tag.starts_with("x-") || tag.starts_with("X-") {
-            // private use
-            let positions = parse_privateuse(tag.as_bytes())?;
-            let mut normalized = tag.to_owned();
-            normalized.make_ascii_lowercase();
-            return Ok(Self {
-                tag: normalized,
-                positions,
-            });
-        }
-        let positions = parse_langtag(tag.as_bytes())?;
+        let positions = parse_non_grandfathered(tag.as_bytes())?;
         let mut normalized = tag.to_owned();
         normalized[..positions.extlang_end].make_ascii_lowercase();
         if positions.extlang_end < positions.script_end {
@@ -601,16 +576,14 @@ fn parse_language_tag(input: &[u8]) -> Result<TagElementsPositions, LanguageTagP
     if let Some(tag) = is_grandfathered(input) {
         return Ok(TagElementsPositions::language_only(tag.len()));
     }
-    if input.starts_with(b"x-") || input.starts_with(b"X-") {
-        // private use
-        return parse_privateuse(input);
-    }
-    parse_langtag(input)
+    parse_non_grandfathered(input)
 }
 
-/// Handles normal tags.
-fn parse_langtag(input: &[u8]) -> Result<TagElementsPositions, LanguageTagParseError> {
-    #[derive(PartialEq, Eq)]
+fn parse_non_grandfathered(input: &[u8]) -> Result<TagElementsPositions, LanguageTagParseError> {
+    if has_private_use_prefix(input) {
+        return parse_privateuse(input);
+    }
+
     enum State {
         Start,
         AfterLanguage,
@@ -630,17 +603,8 @@ fn parse_langtag(input: &[u8]) -> Result<TagElementsPositions, LanguageTagParseE
     let mut extension_end = 0;
     let mut extlangs_count = 0;
     for (subtag, end) in SubTagIterator::new(input) {
+        check_subtag_length(subtag)?;
         state = match state {
-            _ if subtag.is_empty() => {
-                return Err(LanguageTagParseError {
-                    kind: TagParseErrorKind::EmptySubtag,
-                });
-            }
-            _ if subtag.len() > 8 => {
-                return Err(LanguageTagParseError {
-                    kind: TagParseErrorKind::SubtagTooLong,
-                });
-            }
             State::Start => {
                 // Primary language
                 if subtag.len() < 2 || !is_alphabetic(subtag) {
@@ -664,23 +628,17 @@ fn parse_langtag(input: &[u8]) -> Result<TagElementsPositions, LanguageTagParseE
                 }
                 State::InPrivateUse { expected: false }
             }
-            _ if matches!(subtag, b"x" | b"X") => {
-                // We make sure extension is found
+            _ if subtag.len() == 1 && subtag[0].is_ascii_alphanumeric() => {
                 if let State::InExtension { expected: true } = state {
                     return Err(LanguageTagParseError {
                         kind: TagParseErrorKind::EmptyExtension,
                     });
                 }
-                State::InPrivateUse { expected: true }
-            }
-            _ if subtag.len() == 1 && is_alphanumeric(subtag) => {
-                // We make sure extension is found
-                if let State::InExtension { expected: true } = state {
-                    return Err(LanguageTagParseError {
-                        kind: TagParseErrorKind::EmptyExtension,
-                    });
+                if matches!(subtag[0], b'x' | b'X') {
+                    State::InPrivateUse { expected: true }
+                } else {
+                    State::InExtension { expected: true }
                 }
-                State::InExtension { expected: true }
             }
             State::InExtension { .. } => {
                 if !is_alphanumeric(subtag) {
@@ -721,9 +679,8 @@ fn parse_langtag(input: &[u8]) -> Result<TagElementsPositions, LanguageTagParseE
             | State::AfterExtLang
             | State::AfterScript
             | State::AfterRegion
-                if is_alphanumeric(subtag)
-                    && (subtag.len() >= 5 && subtag[0].is_ascii_alphabetic()
-                        || subtag.len() >= 4 && subtag[0].is_ascii_digit()) =>
+                if (subtag.len() >= 5 || subtag.len() == 4 && subtag[0].is_ascii_digit())
+                    && is_alphanumeric(subtag) =>
             {
                 // Variant
                 variant_end = end;
@@ -749,22 +706,12 @@ fn parse_langtag(input: &[u8]) -> Result<TagElementsPositions, LanguageTagParseE
         });
     }
 
-    // We make sure we have not skipped anyone
-    if extlang_end < language_end {
-        extlang_end = language_end;
-    }
-    if script_end < extlang_end {
-        script_end = extlang_end;
-    }
-    if region_end < script_end {
-        region_end = script_end;
-    }
-    if variant_end < region_end {
-        variant_end = region_end;
-    }
-    if extension_end < variant_end {
-        extension_end = variant_end;
-    }
+    // Absent subtags end at the same offset as the preceding subtag.
+    let extlang_end = extlang_end.max(language_end);
+    let script_end = script_end.max(extlang_end);
+    let region_end = region_end.max(script_end);
+    let variant_end = variant_end.max(region_end);
+    let extension_end = extension_end.max(variant_end);
 
     Ok(TagElementsPositions {
         language_end,
@@ -776,24 +723,20 @@ fn parse_langtag(input: &[u8]) -> Result<TagElementsPositions, LanguageTagParseE
     })
 }
 
+#[inline]
+fn has_private_use_prefix(input: &[u8]) -> bool {
+    matches!(input, [b'x' | b'X', b'-', ..])
+}
+
 fn parse_privateuse(input: &[u8]) -> Result<TagElementsPositions, LanguageTagParseError> {
-    let striped_input = &input[2..];
-    if striped_input.is_empty() {
+    let subtags = &input[2..];
+    if subtags.is_empty() {
         return Err(LanguageTagParseError {
             kind: TagParseErrorKind::EmptyPrivateUse,
         });
     }
-    for (subtag, _) in SubTagIterator::new(striped_input) {
-        if subtag.is_empty() {
-            return Err(LanguageTagParseError {
-                kind: TagParseErrorKind::EmptySubtag,
-            });
-        }
-        if subtag.len() > 8 {
-            return Err(LanguageTagParseError {
-                kind: TagParseErrorKind::SubtagTooLong,
-            });
-        }
+    for subtag in subtags.split(|&byte| byte == b'-') {
+        check_subtag_length(subtag)?;
         if !is_alphanumeric(subtag) {
             return Err(LanguageTagParseError {
                 kind: TagParseErrorKind::InvalidSubtag,
@@ -802,6 +745,16 @@ fn parse_privateuse(input: &[u8]) -> Result<TagElementsPositions, LanguageTagPar
     }
 
     Ok(TagElementsPositions::language_only(input.len()))
+}
+
+#[inline]
+fn check_subtag_length(subtag: &[u8]) -> Result<(), LanguageTagParseError> {
+    let kind = match subtag.len() {
+        0 => TagParseErrorKind::EmptySubtag,
+        1..=8 => return Ok(()),
+        _ => TagParseErrorKind::SubtagTooLong,
+    };
+    Err(LanguageTagParseError { kind })
 }
 
 struct ExtensionsIterator<'a> {
